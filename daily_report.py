@@ -99,6 +99,22 @@ def fetch_pools(kind: str) -> list[dict]:
     return data.get("data") or []
 
 
+def fetch_sol_daily_volumes() -> dict[str, float]:
+    """SOL 24h volume sampled once per UTC day over the last 7 days.
+
+    CoinGecko /coins/solana/market_chart total_volumes are rolling 24h
+    volumes; taking the last sample of each day gives a clean daily series
+    for a 7-day volume-trend read.
+    """
+    data = cg_get("/coins/solana/market_chart?vs_currency=usd&days=7")
+    by_day: dict[str, float] = {}
+    for ts, vol in data.get("total_volumes") or []:
+        day = datetime.fromtimestamp(ts / 1000, timezone.utc).strftime("%Y-%m-%d")
+        if vol:
+            by_day[day] = float(vol)
+    return by_day
+
+
 # ------------------------------------------------------------------ report
 
 def build() -> tuple[str, str, dict]:
@@ -127,11 +143,29 @@ def build() -> tuple[str, str, dict]:
         stats["sources_ok"].append("GeckoTerminal trending pools")
     except Exception:
         stats["sources_failed"].append("GeckoTerminal trending pools")
+    time.sleep(3)
+
+    sol_volumes: dict[str, float] = {}
+    try:
+        sol_volumes = fetch_sol_daily_volumes()
+        stats["sources_ok"].append("CoinGecko /coins/solana/market_chart (7d volumes)")
+    except Exception:
+        stats["sources_failed"].append("CoinGecko /coins/solana/market_chart")
 
     sol = next((r for r in rows if r.get("id") == "solana"), None)
     tail = [r for r in rows[25:] if (r.get("total_volume") or 0) >= MIN_VOLUME]
     gainers = sorted(tail, key=lambda r: r.get("price_change_percentage_24h") or -1e9, reverse=True)[:10]
     losers = sorted(tail, key=lambda r: r.get("price_change_percentage_24h") or 1e9)[:10]
+    gainers7 = sorted(tail, key=lambda r: r.get("price_change_percentage_7d_in_currency") or -1e9, reverse=True)[:10]
+    losers7 = sorted(tail, key=lambda r: r.get("price_change_percentage_7d_in_currency") or 1e9)[:10]
+    vol_days = sorted(sol_volumes)
+    vol_trend_pct = None
+    if len(vol_days) >= 4:
+        half = len(vol_days) // 2
+        first = sum(sol_volumes[d] for d in vol_days[:half]) / half
+        second = sum(sol_volumes[d] for d in vol_days[half:]) / (len(vol_days) - half)
+        if first:
+            vol_trend_pct = (second / first - 1) * 100
     anomalies = sorted(
         tail,
         key=lambda r: (r.get("total_volume") or 0) / (r.get("market_cap") or 1),
@@ -158,6 +192,27 @@ def build() -> tuple[str, str, dict]:
         md.append(f"- **{r['name']} ({r['symbol'].upper()})** {fmt_pct(r.get('price_change_percentage_24h'))} "
                   f"— price {fmt_usd(r.get('current_price'))}, mcap {fmt_usd(r.get('market_cap'), 0)}, "
                   f"vol {fmt_usd(r.get('total_volume'), 0)}")
+    md.append("")
+    md.append("## Top gainers (long tail, 7d)")
+    for r in gainers7:
+        md.append(f"- **{r['name']} ({r['symbol'].upper()})** {fmt_pct(r.get('price_change_percentage_7d_in_currency'))} "
+                  f"— price {fmt_usd(r.get('current_price'))}, mcap {fmt_usd(r.get('market_cap'), 0)}, "
+                  f"vol {fmt_usd(r.get('total_volume'), 0)}")
+    md.append("")
+    md.append("## Top losers (long tail, 7d)")
+    for r in losers7:
+        md.append(f"- **{r['name']} ({r['symbol'].upper()})** {fmt_pct(r.get('price_change_percentage_7d_in_currency'))} "
+                  f"— price {fmt_usd(r.get('current_price'))}, mcap {fmt_usd(r.get('market_cap'), 0)}, "
+                  f"vol {fmt_usd(r.get('total_volume'), 0)}")
+    md.append("")
+    md.append("## 7-day volume trend (SOL, CoinGecko market_chart)")
+    if vol_days:
+        series = ", ".join(f"{d[5:]}: {fmt_usd(sol_volumes[d], 0)}" for d in vol_days)
+        md.append(f"- SOL 24h volume by day: {series} (CoinGecko /coins/solana/market_chart, {fetched})")
+        if vol_trend_pct is not None:
+            md.append(f"- Trend: second half of the week averaged **{vol_trend_pct:+.1f}%** vs the first half.")
+    else:
+        md.append("- (unavailable this run)")
     md.append("")
     md.append("## Volume anomalies (24h volume / market cap)")
     for r in anomalies:
@@ -193,10 +248,10 @@ def build() -> tuple[str, str, dict]:
         trs = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in body_rows)
         return f"<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>"
 
-    def mover_rows(data):
+    def mover_rows(data, field="price_change_percentage_24h"):
         out = []
         for r in data:
-            pct = r.get("price_change_percentage_24h") or 0
+            pct = r.get(field) or 0
             cls = "pos" if pct >= 0 else "neg"
             bar_w = min(abs(pct), 100)
             out.append([
@@ -208,6 +263,12 @@ def build() -> tuple[str, str, dict]:
                 f'<div class="bar {cls}"><i style="width:{bar_w:.0f}%"></i></div>',
             ])
         return out
+
+    vol_rows_html = [[d, fmt_usd(sol_volumes[d], 0)] for d in vol_days]
+    vol_trend_line = ""
+    if vol_trend_pct is not None:
+        vol_trend_line = (f"<p class='ctx'>Second half of the week averaged "
+                          f"<b>{vol_trend_pct:+.1f}%</b> vs the first half.</p>")
 
     sol_line = ""
     if sol:
@@ -256,11 +317,19 @@ footer{{margin-top:2.5rem;color:#5a6b63;font-size:.85rem}}
 </style></head><body>
 <h1>🌴 Solana Long-Tail Daily</h1>
 <p class="sub">{today()} · generated {fetched} · long tail = Solana-ecosystem coins ranked #26+ by market cap with ≥ ${MIN_VOLUME:,} 24h volume (n={len(tail)})</p>
+<p class="sub">Data powered by CoinGecko API and GeckoTerminal (CoinGecko's on-chain data product).</p>
 {sol_line}
 <h2>🚀 Top gainers (24h)</h2>
 {table(["Token", "24h", "Price", "Market cap", "24h volume", ""], mover_rows(gainers))}
 <h2>🩸 Top losers (24h)</h2>
 {table(["Token", "24h", "Price", "Market cap", "24h volume", ""], mover_rows(losers))}
+<h2>📅 Top gainers (7d)</h2>
+{table(["Token", "7d", "Price", "Market cap", "24h volume", ""], mover_rows(gainers7, "price_change_percentage_7d_in_currency"))}
+<h2>📉 Top losers (7d)</h2>
+{table(["Token", "7d", "Price", "Market cap", "24h volume", ""], mover_rows(losers7, "price_change_percentage_7d_in_currency"))}
+<h2>🌊 7-day volume trend (SOL 24h volume by day)</h2>
+{table(["Day (UTC)", "SOL 24h volume"], vol_rows_html) if vol_rows_html else "<p>(unavailable this run)</p>"}
+{vol_trend_line}
 <h2>🔥 Volume anomalies (volume / market cap)</h2>
 {table(["Token", "Turnover", "24h volume", "Market cap"], anomaly_rows)}
 <h2>🌱 New Solana DEX pools</h2>
